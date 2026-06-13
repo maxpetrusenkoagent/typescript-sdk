@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
+
 import type { FetchLike, OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/core';
 import { OAuthClientInformationFullSchema, OAuthTokensSchema } from '@modelcontextprotocol/core';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 
 import type { OAuthRegisteredClientsStore } from '../clients.js';
 import { ServerError } from '../errors.js';
@@ -10,6 +12,13 @@ import type { AuthInfo } from '../types.js';
 export type ProxyEndpoints = {
     authorizationUrl: string;
     tokenUrl: string;
+    /**
+     * Optional local callback URL registered with the upstream authorization server.
+     *
+     * When set, authorization requests send this URL upstream and the provider relays
+     * the upstream callback back to the original MCP client redirect URI.
+     */
+    callbackUrl?: string;
     revocationUrl?: string;
     registrationUrl?: string;
 };
@@ -36,6 +45,14 @@ export type ProxyOptions = {
     fetch?: FetchLike;
 };
 
+type PendingAuthorization = {
+    redirectUri: string;
+    state?: string;
+    expiresAt: number;
+};
+
+const AUTHORIZATION_STATE_TTL_MS = 10 * 60 * 1000;
+
 /**
  * Implements an OAuth server that proxies requests to another OAuth server.
  */
@@ -44,6 +61,7 @@ export class ProxyOAuthServerProvider implements OAuthServerProvider {
     protected readonly _verifyAccessToken: (token: string) => Promise<AuthInfo>;
     protected readonly _getClient: (clientId: string) => Promise<OAuthClientInformationFull | undefined>;
     protected readonly _fetch?: FetchLike;
+    protected readonly _pendingAuthorizations = new Map<string, PendingAuthorization>();
 
     skipLocalPkceValidation = true;
 
@@ -88,6 +106,10 @@ export class ProxyOAuthServerProvider implements OAuthServerProvider {
         }
     }
 
+    get authorizationCallbackUrl(): string | undefined {
+        return this._endpoints.callbackUrl;
+    }
+
     get clientsStore(): OAuthRegisteredClientsStore {
         const registrationUrl = this._endpoints.registrationUrl;
         return {
@@ -117,21 +139,74 @@ export class ProxyOAuthServerProvider implements OAuthServerProvider {
     async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
         // Start with required OAuth parameters
         const targetUrl = new URL(this._endpoints.authorizationUrl);
+        const proxyState = this._endpoints.callbackUrl ? randomUUID() : undefined;
+        const upstreamRedirectUri = this._endpoints.callbackUrl ?? params.redirectUri;
+
+        if (proxyState) {
+            this._deleteExpiredAuthorizations();
+            this._pendingAuthorizations.set(proxyState, {
+                redirectUri: params.redirectUri,
+                state: params.state,
+                expiresAt: Date.now() + AUTHORIZATION_STATE_TTL_MS
+            });
+        }
+
         const searchParams = new URLSearchParams({
             client_id: client.client_id,
             response_type: 'code',
-            redirect_uri: params.redirectUri,
+            redirect_uri: upstreamRedirectUri,
             code_challenge: params.codeChallenge,
             code_challenge_method: 'S256'
         });
 
         // Add optional standard OAuth parameters
-        if (params.state) searchParams.set('state', params.state);
+        if (proxyState) {
+            searchParams.set('state', proxyState);
+        } else if (params.state) {
+            searchParams.set('state', params.state);
+        }
         if (params.scopes?.length) searchParams.set('scope', params.scopes.join(' '));
         if (params.resource) searchParams.set('resource', params.resource.href);
 
         targetUrl.search = searchParams.toString();
         res.redirect(targetUrl.toString());
+    }
+
+    async handleAuthorizationCallback(req: Request, res: Response): Promise<void> {
+        this._deleteExpiredAuthorizations();
+
+        const state = getSingleQueryParam(req.query.state);
+        const pending = state ? this._pendingAuthorizations.get(state) : undefined;
+
+        if (!state || !pending) {
+            res.status(400).json({ error: 'invalid_request', error_description: 'Unknown OAuth authorization state' });
+            return;
+        }
+
+        this._pendingAuthorizations.delete(state);
+
+        const redirectUrl = new URL(pending.redirectUri);
+        const error = getSingleQueryParam(req.query.error);
+        const errorDescription = getSingleQueryParam(req.query.error_description);
+        const code = getSingleQueryParam(req.query.code);
+
+        if (error) {
+            redirectUrl.searchParams.set('error', error);
+            if (errorDescription) {
+                redirectUrl.searchParams.set('error_description', errorDescription);
+            }
+        } else if (code) {
+            redirectUrl.searchParams.set('code', code);
+        } else {
+            redirectUrl.searchParams.set('error', 'invalid_request');
+            redirectUrl.searchParams.set('error_description', 'Missing authorization code');
+        }
+
+        if (pending.state) {
+            redirectUrl.searchParams.set('state', pending.state);
+        }
+
+        res.redirect(302, redirectUrl.toString());
     }
 
     async challengeForAuthorizationCode(_client: OAuthClientInformationFull, _authorizationCode: string): Promise<string> {
@@ -161,8 +236,9 @@ export class ProxyOAuthServerProvider implements OAuthServerProvider {
             params.append('code_verifier', codeVerifier);
         }
 
-        if (redirectUri) {
-            params.append('redirect_uri', redirectUri);
+        const upstreamRedirectUri = this._endpoints.callbackUrl ?? redirectUri;
+        if (upstreamRedirectUri) {
+            params.append('redirect_uri', upstreamRedirectUri);
         }
 
         if (resource) {
@@ -230,4 +306,17 @@ export class ProxyOAuthServerProvider implements OAuthServerProvider {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
         return this._verifyAccessToken(token);
     }
+
+    protected _deleteExpiredAuthorizations(): void {
+        const now = Date.now();
+        for (const [state, pending] of this._pendingAuthorizations) {
+            if (pending.expiresAt <= now) {
+                this._pendingAuthorizations.delete(state);
+            }
+        }
+    }
+}
+
+function getSingleQueryParam(value: unknown): string | undefined {
+    return typeof value === 'string' ? value : undefined;
 }

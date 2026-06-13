@@ -1,4 +1,4 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { ProxyOAuthServerProvider, ProxyOptions } from '../../../src/auth/providers/proxyProvider.js';
 import { AuthInfo } from '../../../src/auth/types.js';
 import { OAuthClientInformationFull, OAuthTokens } from '@modelcontextprotocol/core';
@@ -106,6 +106,70 @@ describe('Proxy OAuth Server Provider', () => {
 
             expect(mockResponse.redirect).toHaveBeenCalledWith(expectedUrl.toString());
         });
+
+        it('uses the configured upstream callback URL instead of the MCP client redirect URI', async () => {
+            const proxyWithCallback = new ProxyOAuthServerProvider({
+                ...baseOptions,
+                endpoints: {
+                    ...baseOptions.endpoints,
+                    callbackUrl: 'http://localhost:8000/oauth/callback'
+                }
+            });
+
+            await proxyWithCallback.authorize(
+                validClient,
+                {
+                    redirectUri: 'http://127.0.0.1:33418/',
+                    codeChallenge: 'test-challenge',
+                    state: 'mcp-client-state',
+                    scopes: ['openid', 'email']
+                },
+                mockResponse
+            );
+
+            expect(mockResponse.redirect).toHaveBeenCalledOnce();
+            const redirectTarget = new URL((mockResponse.redirect as unknown as Mock).mock.calls[0]![0] as string);
+            expect(redirectTarget.origin + redirectTarget.pathname).toBe('https://auth.example.com/authorize');
+            expect(redirectTarget.searchParams.get('redirect_uri')).toBe('http://localhost:8000/oauth/callback');
+            expect(redirectTarget.searchParams.get('state')).not.toBe('mcp-client-state');
+        });
+
+        it('relays the upstream callback to the original MCP client redirect URI', async () => {
+            const proxyWithCallback = new ProxyOAuthServerProvider({
+                ...baseOptions,
+                endpoints: {
+                    ...baseOptions.endpoints,
+                    callbackUrl: 'http://localhost:8000/oauth/callback'
+                }
+            });
+
+            await proxyWithCallback.authorize(
+                validClient,
+                {
+                    redirectUri: 'http://127.0.0.1:33418/',
+                    codeChallenge: 'test-challenge',
+                    state: 'mcp-client-state'
+                },
+                mockResponse
+            );
+
+            const upstreamRedirect = new URL((mockResponse.redirect as unknown as Mock).mock.calls[0]![0] as string);
+            const proxyState = upstreamRedirect.searchParams.get('state');
+            const callbackResponse = {
+                redirect: vi.fn(),
+                status: vi.fn().mockReturnThis(),
+                json: vi.fn()
+            } as unknown as Response;
+
+            await proxyWithCallback.handleAuthorizationCallback(
+                { query: { code: 'google-code', state: proxyState } } as unknown as Request,
+                callbackResponse
+            );
+
+            expect(callbackResponse.redirect).toHaveBeenCalledOnce();
+            const relayTarget = new URL((callbackResponse.redirect as unknown as Mock).mock.calls[0]![1] as string);
+            expect(relayTarget.href).toBe('http://127.0.0.1:33418/?code=google-code&state=mcp-client-state');
+        });
     });
 
     describe('token exchange', () => {
@@ -153,6 +217,35 @@ describe('Proxy OAuth Server Provider', () => {
                         'Content-Type': 'application/x-www-form-urlencoded'
                     },
                     body: expect.stringContaining(`redirect_uri=${encodeURIComponent(redirectUri)}`)
+                })
+            );
+            expect(tokens).toEqual(mockTokenResponse);
+        });
+
+        it('uses the configured upstream callback URL during token exchange', async () => {
+            const proxyWithCallback = new ProxyOAuthServerProvider({
+                ...baseOptions,
+                endpoints: {
+                    ...baseOptions.endpoints,
+                    callbackUrl: 'http://localhost:8000/oauth/callback'
+                }
+            });
+
+            const tokens = await proxyWithCallback.exchangeAuthorizationCode(
+                validClient,
+                'test-code',
+                'test-verifier',
+                'http://127.0.0.1:33418/'
+            );
+
+            expect(global.fetch).toHaveBeenCalledWith(
+                'https://auth.example.com/token',
+                expect.objectContaining({
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: expect.stringContaining(`redirect_uri=${encodeURIComponent('http://localhost:8000/oauth/callback')}`)
                 })
             );
             expect(tokens).toEqual(mockTokenResponse);

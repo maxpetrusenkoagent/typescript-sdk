@@ -13,6 +13,11 @@ import type { TokenHandlerOptions } from './handlers/token.js';
 import { tokenHandler } from './handlers/token.js';
 import type { OAuthServerProvider } from './provider.js';
 
+type OAuthServerProviderWithAuthorizationCallback = OAuthServerProvider & {
+    authorizationCallbackUrl?: string;
+    handleAuthorizationCallback?: RequestHandler;
+};
+
 // Check for dev mode flag that allows HTTP issuer URLs (for development/testing only)
 const allowInsecureIssuerUrl =
     process.env.MCP_DANGEROUSLY_ALLOW_INSECURE_ISSUER_URL === 'true' || process.env.MCP_DANGEROUSLY_ALLOW_INSECURE_ISSUER_URL === '1';
@@ -134,6 +139,7 @@ export const createOAuthMetadata = (options: {
  */
 export function mcpAuthRouter(options: AuthRouterOptions): RequestHandler {
     const oauthMetadata = createOAuthMetadata(options);
+    const providerWithAuthorizationCallback = options.provider as OAuthServerProviderWithAuthorizationCallback;
 
     const router = express.Router();
 
@@ -143,6 +149,13 @@ export function mcpAuthRouter(options: AuthRouterOptions): RequestHandler {
     );
 
     router.use(new URL(oauthMetadata.token_endpoint).pathname, tokenHandler({ provider: options.provider, ...options.tokenOptions }));
+
+    if (providerWithAuthorizationCallback.authorizationCallbackUrl && providerWithAuthorizationCallback.handleAuthorizationCallback) {
+        router.get(
+            new URL(providerWithAuthorizationCallback.authorizationCallbackUrl).pathname,
+            providerWithAuthorizationCallback.handleAuthorizationCallback.bind(options.provider)
+        );
+    }
 
     router.use(
         mcpAuthMetadataRouter({

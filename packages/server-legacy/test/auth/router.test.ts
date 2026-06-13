@@ -6,6 +6,7 @@ import express, { Response } from 'express';
 import supertest from 'supertest';
 import { AuthInfo } from '../../src/auth/types.js';
 import { InvalidTokenError } from '../../src/auth/errors.js';
+import { ProxyOAuthServerProvider } from '../../src/auth/providers/proxyProvider.js';
 
 describe('MCP Auth Router', () => {
     // Setup mock provider with full capabilities
@@ -366,6 +367,52 @@ describe('MCP Auth Router', () => {
                 token: 'token_to_revoke'
             });
             expect(revokeResponse.status).toBe(404);
+        });
+
+        it('routes proxy authorization callbacks to the original MCP client redirect URI', async () => {
+            const proxyApp = express();
+            const proxyProvider = new ProxyOAuthServerProvider({
+                endpoints: {
+                    authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+                    tokenUrl: 'https://oauth2.googleapis.com/token',
+                    callbackUrl: 'http://localhost:8000/oauth/callback'
+                },
+                verifyAccessToken: async token => ({ token, clientId: 'valid-client', scopes: [] }),
+                getClient: async clientId =>
+                    clientId === 'valid-client'
+                        ? {
+                              client_id: 'valid-client',
+                              client_secret: 'valid-secret',
+                              redirect_uris: ['http://127.0.0.1/']
+                          }
+                        : undefined
+            });
+
+            proxyApp.use(mcpAuthRouter({ provider: proxyProvider, issuerUrl: new URL('http://localhost:8000') }));
+
+            const authorizeResponse = await supertest(proxyApp).get('/authorize').query({
+                client_id: 'valid-client',
+                response_type: 'code',
+                code_challenge: 'challenge123',
+                code_challenge_method: 'S256',
+                redirect_uri: 'http://127.0.0.1:33418/',
+                state: 'mcp-client-state'
+            });
+
+            expect(authorizeResponse.status).toBe(302);
+            const upstreamLocation = new URL(authorizeResponse.header.location!);
+            expect(upstreamLocation.searchParams.get('redirect_uri')).toBe('http://localhost:8000/oauth/callback');
+            const proxyState = upstreamLocation.searchParams.get('state');
+            expect(proxyState).toBeTruthy();
+
+            const callbackResponse = await supertest(proxyApp).get('/oauth/callback').query({
+                code: 'google-code',
+                state: proxyState
+            });
+
+            expect(callbackResponse.status).toBe(302);
+            const relayLocation = new URL(callbackResponse.header.location!);
+            expect(relayLocation.href).toBe('http://127.0.0.1:33418/?code=google-code&state=mcp-client-state');
         });
     });
 });
