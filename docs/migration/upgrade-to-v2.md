@@ -215,6 +215,14 @@ A few transports need a decision the codemod can't make:
   (deprecated, frozen v1 copy); migrate AS to a dedicated IdP/OAuth library. `AuthInfo`
   is now re-exported by `@modelcontextprotocol/client` and `@modelcontextprotocol/server`.
 
+  `ProxyOAuthServerProvider` is only a legacy migration bridge. It does not make
+  OAuth token passthrough safe: an MCP server must not accept access tokens from MCP
+  clients unless those tokens were issued for that MCP server. Do not use it to
+  blindly accept upstream API tokens or forward client-provided upstream tokens to a
+  downstream API. Keep MCP-server credentials and upstream API credentials separated;
+  see the MCP security guidance on
+  [token passthrough](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices#token-passthrough).
+
   The codemod's [`importMap.ts`](../../packages/codemod/src/migrations/v1-to-v2/mappings/importMap.ts)
   routes every `…/server/auth/**` deep path (including
   `…/server/auth/middleware/{bearerAuth,allowedMethods,clientAuth}.js`,

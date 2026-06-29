@@ -7,6 +7,14 @@ Provides two pieces of v1 server functionality removed in v2:
 - **SSE Transport** (`./sse`) — The `SSEServerTransport` class, replaced in v2 by `NodeStreamableHTTPServerTransport` (from `@modelcontextprotocol/node`) or `WebStandardStreamableHTTPServerTransport` (from `@modelcontextprotocol/server`)
 - **OAuth Authorization Server** (`./auth`) — The `mcpAuthRouter` and related helpers, removed in v2 because MCP servers should use dedicated OAuth providers
 
+> [!WARNING]
+> The legacy OAuth proxy helpers are not a token-passthrough escape hatch. An MCP
+> server must not accept access tokens from MCP clients unless those tokens were
+> issued for that MCP server. Do not configure `ProxyOAuthServerProvider` to
+> blindly accept upstream API tokens or pass client-provided tokens through to a
+> downstream API. See the MCP security guidance on
+> [token passthrough](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices#token-passthrough).
+
 ## Installation
 
 ```bash
@@ -36,4 +44,4 @@ import { SSEServerTransport, mcpAuthRouter } from '@modelcontextprotocol/server-
 ## Migration
 
 - **SSE → StreamableHTTP**: Use `NodeStreamableHTTPServerTransport` from `@modelcontextprotocol/node` (Node.js) or `WebStandardStreamableHTTPServerTransport` from `@modelcontextprotocol/server` (Web Standard / Cloudflare Workers)
-- **Auth router → Dedicated IdP**: Use a dedicated OAuth provider (Auth0, Keycloak, etc.) instead of the built-in OAuth Authorization Server
+- **Auth router → Dedicated IdP**: Use a dedicated OAuth provider (Auth0, Keycloak, etc.) instead of the built-in OAuth Authorization Server. For proxy scenarios, keep MCP-server credentials and upstream API credentials separated; do not pass upstream API tokens through as MCP access tokens.

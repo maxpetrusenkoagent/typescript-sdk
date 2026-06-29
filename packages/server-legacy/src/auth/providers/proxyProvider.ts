@@ -21,7 +21,11 @@ export type ProxyOptions = {
     endpoints: ProxyEndpoints;
 
     /**
-     * Function to verify access tokens and return auth info
+     * Function to verify access tokens and return auth info.
+     *
+     * This must validate tokens as credentials issued for this MCP server. Do not
+     * use this hook to blindly accept upstream API tokens from MCP clients or to
+     * pass those client-provided tokens through to downstream APIs.
      */
     verifyAccessToken: (token: string) => Promise<AuthInfo>;
 
@@ -38,6 +42,11 @@ export type ProxyOptions = {
 
 /**
  * Implements an OAuth server that proxies requests to another OAuth server.
+ *
+ * @deprecated This is a frozen v1 migration helper. New MCP servers should use a
+ * dedicated OAuth/OIDC provider instead. In particular, this class does not make
+ * token passthrough safe: MCP servers must not accept tokens that were not issued
+ * for the MCP server itself.
  */
 export class ProxyOAuthServerProvider implements OAuthServerProvider {
     protected readonly _endpoints: ProxyEndpoints;
