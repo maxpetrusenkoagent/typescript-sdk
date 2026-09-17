@@ -36,16 +36,22 @@ describe('Issue #1234 - Resource metadata URL lost after redirect', () => {
         };
 
         // Mock discovery and registration calls
-        mockFetch.mockImplementation(async (url) => {
+        mockFetch.mockImplementation(async url => {
             const urlStr = String(url);
             if (urlStr === wellKnownUrl) {
-                return new Response(JSON.stringify(resourceMetadata), { status: 200, url: wellKnownUrl });
+                return new Response(JSON.stringify(resourceMetadata), {
+                    status: 200
+                });
             }
             if (urlStr === authWellKnownUrl) {
-                return new Response(JSON.stringify(authMetadata), { status: 200, url: authWellKnownUrl });
+                return new Response(JSON.stringify(authMetadata), {
+                    status: 200
+                });
             }
             if (urlStr === `${authServerUrl}/register`) {
-                return new Response(JSON.stringify(clientInformation), { status: 201 });
+                return new Response(JSON.stringify(clientInformation), {
+                    status: 201
+                });
             }
             return new Response(null, { status: 404 });
         });
@@ -58,6 +64,9 @@ describe('Issue #1234 - Resource metadata URL lost after redirect', () => {
             },
             redirectUrl: 'https://client.example.com/callback',
             clientInformation: () => undefined,
+            tokens: () => undefined,
+            saveTokens: vi.fn(),
+            codeVerifier: () => '',
             saveDiscoveryState,
             saveClientInformation: vi.fn(),
             saveCodeVerifier: vi.fn(),
@@ -66,13 +75,13 @@ describe('Issue #1234 - Resource metadata URL lost after redirect', () => {
 
         try {
             await auth(provider, { serverUrl });
-        } catch (e) {
-            // console.error(e);
+        } catch {
+            // Ignore errors after discovery
         }
 
         expect(saveDiscoveryState).toHaveBeenCalled();
         const savedState = saveDiscoveryState.mock.calls[0][0];
-        
+
         expect(savedState.resourceMetadataUrl).toBe(wellKnownUrl);
         expect(savedState.authorizationServerMetadataUrl).toBe(authWellKnownUrl);
     });
