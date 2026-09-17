@@ -223,13 +223,7 @@ export interface OAuthClientProvider {
  * authorization server metadata discovery. Persisting this state avoids
  * redundant discovery HTTP requests on subsequent {@linkcode auth} calls.
  */
-// TODO: Consider adding `authorizationServerMetadataUrl` to capture the exact well-known URL
-// at which authorization server metadata was discovered. This would require
-// `discoverAuthorizationServerMetadata()` to return the successful discovery URL.
-export interface OAuthDiscoveryState extends OAuthServerInfo {
-    /** The URL at which the protected resource metadata was found, if available. */
-    resourceMetadataUrl?: string;
-}
+export interface OAuthDiscoveryState extends OAuthServerInfo {}
 
 export type AuthResult = 'AUTHORIZED' | 'REDIRECT';
 
@@ -455,21 +449,30 @@ async function authInternal(
         effectiveResourceMetadataUrl = new URL(cachedState.resourceMetadataUrl);
     }
 
+    let authorizationServerMetadataUrl = cachedState?.authorizationServerMetadataUrl;
     if (cachedState?.authorizationServerUrl) {
         // Restore discovery state from cache
         authorizationServerUrl = cachedState.authorizationServerUrl;
         resourceMetadata = cachedState.resourceMetadata;
-        metadata =
-            cachedState.authorizationServerMetadata ?? (await discoverAuthorizationServerMetadata(authorizationServerUrl, { fetchFn }));
+
+        if (cachedState.authorizationServerMetadata) {
+            metadata = cachedState.authorizationServerMetadata;
+        } else {
+            const result = await discoverAuthorizationServerMetadataWithUrl(authorizationServerUrl, { fetchFn });
+            metadata = result?.metadata;
+            authorizationServerMetadataUrl = result?.url;
+        }
 
         // If resource metadata wasn't cached, try to fetch it for selectResourceURL
         if (!resourceMetadata) {
             try {
-                resourceMetadata = await discoverOAuthProtectedResourceMetadata(
-                    serverUrl,
-                    { resourceMetadataUrl: effectiveResourceMetadataUrl },
-                    fetchFn
-                );
+                const result = await discoverMetadataWithFallback(serverUrl, 'oauth-protected-resource', fetchFn ?? fetch, {
+                    metadataUrl: effectiveResourceMetadataUrl
+                });
+                if (result && result.response.ok) {
+                    effectiveResourceMetadataUrl = new URL(result.url);
+                    resourceMetadata = OAuthProtectedResourceMetadataSchema.parse(await result.response.json());
+                }
             } catch {
                 // RFC 9728 not available — selectResourceURL will handle undefined
             }
@@ -479,6 +482,7 @@ async function authInternal(
         if (metadata !== cachedState.authorizationServerMetadata || resourceMetadata !== cachedState.resourceMetadata) {
             await provider.saveDiscoveryState?.({
                 authorizationServerUrl: String(authorizationServerUrl),
+                authorizationServerMetadataUrl,
                 resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
                 resourceMetadata,
                 authorizationServerMetadata: metadata
@@ -492,12 +496,10 @@ async function authInternal(
         resourceMetadata = serverInfo.resourceMetadata;
 
         // Persist discovery state for future use
-        // TODO: resourceMetadataUrl is only populated when explicitly provided via options
-        // or loaded from cached state. The URL derived internally by
-        // discoverOAuthProtectedResourceMetadata() is not captured back here.
         await provider.saveDiscoveryState?.({
             authorizationServerUrl: String(authorizationServerUrl),
-            resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
+            authorizationServerMetadataUrl: serverInfo.authorizationServerMetadataUrl,
+            resourceMetadataUrl: serverInfo.resourceMetadataUrl || effectiveResourceMetadataUrl?.toString(),
             resourceMetadata,
             authorizationServerMetadata: metadata
         });
@@ -769,10 +771,12 @@ export async function discoverOAuthProtectedResourceMetadata(
     opts?: { protocolVersion?: string; resourceMetadataUrl?: string | URL },
     fetchFn: FetchLike = fetch
 ): Promise<OAuthProtectedResourceMetadata> {
-    const response = await discoverMetadataWithFallback(serverUrl, 'oauth-protected-resource', fetchFn, {
+    const result = await discoverMetadataWithFallback(serverUrl, 'oauth-protected-resource', fetchFn, {
         protocolVersion: opts?.protocolVersion,
         metadataUrl: opts?.resourceMetadataUrl
     });
+
+    const response = result?.response;
 
     if (!response || response.status === 404) {
         await response?.body?.cancel();
@@ -847,7 +851,7 @@ async function discoverMetadataWithFallback(
     wellKnownType: 'oauth-authorization-server' | 'oauth-protected-resource',
     fetchFn: FetchLike,
     opts?: { protocolVersion?: string; metadataUrl?: string | URL; metadataServerUrl?: string | URL }
-): Promise<Response | undefined> {
+): Promise<{ response: Response; url: string } | undefined> {
     const issuer = new URL(serverUrl);
     const protocolVersion = opts?.protocolVersion ?? LATEST_PROTOCOL_VERSION;
 
@@ -866,10 +870,13 @@ async function discoverMetadataWithFallback(
     // If path-aware discovery fails with 404 and we're not already at root, try fallback to root discovery
     if (!opts?.metadataUrl && shouldAttemptFallback(response, issuer.pathname)) {
         const rootUrl = new URL(`/.well-known/${wellKnownType}`, issuer);
-        response = await tryMetadataDiscovery(rootUrl, protocolVersion, fetchFn);
+        const rootResponse = await tryMetadataDiscovery(rootUrl, protocolVersion, fetchFn);
+        if (rootResponse) {
+            return { response: rootResponse, url: rootUrl.toString() };
+        }
     }
 
-    return response;
+    return response ? { response, url: url.toString() } : undefined;
 }
 
 /**
@@ -902,10 +909,12 @@ export async function discoverOAuthMetadata(
     }
     protocolVersion ??= LATEST_PROTOCOL_VERSION;
 
-    const response = await discoverMetadataWithFallback(authorizationServerUrl, 'oauth-authorization-server', fetchFn, {
+    const result = await discoverMetadataWithFallback(authorizationServerUrl, 'oauth-authorization-server', fetchFn, {
         protocolVersion,
         metadataServerUrl: authorizationServerUrl
     });
+
+    const response = result?.response;
 
     if (!response || response.status === 404) {
         await response?.body?.cancel();
@@ -1002,6 +1011,23 @@ export async function discoverAuthorizationServerMetadata(
         protocolVersion?: string;
     } = {}
 ): Promise<AuthorizationServerMetadata | undefined> {
+    const result = await discoverAuthorizationServerMetadataWithUrl(authorizationServerUrl, { fetchFn, protocolVersion });
+    return result?.metadata;
+}
+
+/**
+ * Internal version of `discoverAuthorizationServerMetadata` that also returns the URL.
+ */
+async function discoverAuthorizationServerMetadataWithUrl(
+    authorizationServerUrl: string | URL,
+    {
+        fetchFn = fetch,
+        protocolVersion = LATEST_PROTOCOL_VERSION
+    }: {
+        fetchFn?: FetchLike;
+        protocolVersion?: string;
+    } = {}
+): Promise<{ metadata: AuthorizationServerMetadata; url: string } | undefined> {
     const headers = {
         'MCP-Protocol-Version': protocolVersion,
         Accept: 'application/json'
@@ -1035,9 +1061,15 @@ export async function discoverAuthorizationServerMetadata(
 
         // Parse and validate based on type
         if (type === 'oauth') {
-            return OAuthMetadataSchema.parse(await response.json());
+            return {
+                metadata: OAuthMetadataSchema.parse(await response.json()),
+                url: endpointUrl.toString()
+            };
         } else {
-            return OpenIdProviderDiscoveryMetadataSchema.parse(await response.json());
+            return {
+                metadata: OpenIdProviderDiscoveryMetadataSchema.parse(await response.json()),
+                url: endpointUrl.toString()
+            };
         }
     }
 
@@ -1061,10 +1093,20 @@ export interface OAuthServerInfo {
     authorizationServerMetadata?: AuthorizationServerMetadata;
 
     /**
+     * The URL at which the authorization server metadata was found, if available.
+     */
+    authorizationServerMetadataUrl?: string;
+
+    /**
      * The OAuth 2.0 Protected Resource Metadata from RFC 9728,
      * or `undefined` if the server does not support it.
      */
     resourceMetadata?: OAuthProtectedResourceMetadata;
+
+    /**
+     * The URL at which the protected resource metadata was found, if available.
+     */
+    resourceMetadataUrl?: string;
 }
 
 /**
@@ -1097,14 +1139,18 @@ export async function discoverOAuthServerInfo(
     let resourceMetadata: OAuthProtectedResourceMetadata | undefined;
     let authorizationServerUrl: string | undefined;
 
+    let resourceMetadataUrl: string | undefined;
     try {
-        resourceMetadata = await discoverOAuthProtectedResourceMetadata(
-            serverUrl,
-            { resourceMetadataUrl: opts?.resourceMetadataUrl },
-            opts?.fetchFn
-        );
-        if (resourceMetadata.authorization_servers && resourceMetadata.authorization_servers.length > 0) {
-            authorizationServerUrl = resourceMetadata.authorization_servers[0];
+        const result = await discoverMetadataWithFallback(serverUrl, 'oauth-protected-resource', opts?.fetchFn ?? fetch, {
+            metadataUrl: opts?.resourceMetadataUrl
+        });
+
+        if (result && result.response.ok) {
+            resourceMetadataUrl = result.url;
+            resourceMetadata = OAuthProtectedResourceMetadataSchema.parse(await result.response.json());
+            if (resourceMetadata.authorization_servers && resourceMetadata.authorization_servers.length > 0) {
+                authorizationServerUrl = resourceMetadata.authorization_servers[0];
+            }
         }
     } catch {
         // RFC 9728 not supported -- fall back to treating the server URL as the authorization server
@@ -1116,12 +1162,16 @@ export async function discoverOAuthServerInfo(
         authorizationServerUrl = String(new URL('/', serverUrl));
     }
 
-    const authorizationServerMetadata = await discoverAuthorizationServerMetadata(authorizationServerUrl, { fetchFn: opts?.fetchFn });
+    const result = await discoverAuthorizationServerMetadataWithUrl(authorizationServerUrl, { fetchFn: opts?.fetchFn });
+    const authorizationServerMetadata = result?.metadata;
+    const authorizationServerMetadataUrl = result?.url;
 
     return {
         authorizationServerUrl,
         authorizationServerMetadata,
-        resourceMetadata
+        authorizationServerMetadataUrl,
+        resourceMetadata,
+        resourceMetadataUrl
     };
 }
 
